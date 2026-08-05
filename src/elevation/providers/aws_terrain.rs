@@ -16,7 +16,9 @@ const MIN_ZOOM: u8 = 10;
 /// Maximum zoom level for terrain tiles
 const MAX_ZOOM: u8 = 15;
 /// Maximum concurrent tile downloads to be respectful to AWS
-const MAX_CONCURRENT_DOWNLOADS: usize = 8;
+/// Matches the Mapterhorn provider: these fetches wait on round trips, so a
+/// wider pool is what actually shortens the download phase on large areas.
+const MAX_CONCURRENT_DOWNLOADS: usize = 32;
 
 /// Maximum number of retry attempts for tile downloads
 const TILE_DOWNLOAD_MAX_RETRIES: u32 = 3;

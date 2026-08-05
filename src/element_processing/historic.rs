@@ -217,6 +217,26 @@ fn generate_cross(editor: &mut WorldEditor, x: i32, z: i32, height: i32) {
 /// The pyramid is built by flood-filling the footprint at ground level,
 /// then shrinking the filled area inward by one block per layer until
 /// only a single apex block (or nothing) remains.
+/// Height in blocks for a `tomb=pyramid` structure.
+///
+/// Real pyramids are not all one shape. Giza's Great Pyramid stands 138.8 m on a
+/// 230 m base — 1.21x its half-base, giving the famous ~52° faces — while a squat
+/// mastaba-style tomb is far shallower. Deriving height from the footprint alone
+/// forces every pyramid to the same 45° slope, which leaves the well-known ones
+/// visibly too short, so the mapped `height` wins whenever it is usable.
+///
+/// `height` is metres above ground and scales with the world; `half_base` is
+/// already in scaled block coordinates. Falls back to classic proportions
+/// (height = half the shorter side) when the tag is missing or malformed.
+fn pyramid_height_blocks(height_tag: Option<&String>, half_base: f64, scale: f64) -> i32 {
+    height_tag
+        .and_then(|h| h.trim_end_matches('m').trim().parse::<f64>().ok())
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .map(|h| h * scale)
+        .unwrap_or(half_base)
+        .max(3.0) as i32
+}
+
 pub fn generate_pyramid(
     editor: &mut WorldEditor,
     element: &ProcessedWay,
@@ -255,13 +275,11 @@ pub fn generate_pyramid(
     let center_x = (min_x + max_x) as f64 / 2.0;
     let center_z = (min_z + max_z) as f64 / 2.0;
 
-    // The pyramid height is half the shorter side of the bounding box (classic proportions)
     let width = (max_x - min_x + 1) as f64;
     let length = (max_z - min_z + 1) as f64;
     let half_base = width.min(length) / 2.0;
-    // Height = half the shorter side (classic pyramid proportions).
-    // Footprint is already in scaled Minecraft coordinates, so no extra scale factor needed.
-    let pyramid_height = half_base.max(3.0) as i32;
+
+    let pyramid_height = pyramid_height_blocks(element.tags.get("height"), half_base, args.scale);
 
     // Build the pyramid layer by layer.
     // For each layer, only place blocks whose Chebyshev distance from the
@@ -335,5 +353,48 @@ pub fn generate_pyramid(
             ]),
             None,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pyramid_height_follows_the_mapped_height() {
+        // Great Pyramid of Giza: 138.8 m tall on a ~230 m base. Deriving the
+        // height from the footprint would give the 115-block half-base instead,
+        // roughly 24 blocks short.
+        let h = "138.8".to_string();
+        assert_eq!(pyramid_height_blocks(Some(&h), 115.0, 1.0), 138);
+    }
+
+    #[test]
+    fn pyramid_height_scales_with_the_world() {
+        let h = "138.8".to_string();
+        assert_eq!(pyramid_height_blocks(Some(&h), 57.5, 0.5), 69);
+    }
+
+    #[test]
+    fn pyramid_height_accepts_a_metre_suffix() {
+        let h = "66 m".to_string();
+        assert_eq!(pyramid_height_blocks(Some(&h), 50.0, 1.0), 66);
+    }
+
+    #[test]
+    fn pyramid_height_falls_back_to_classic_proportions() {
+        // Untagged, malformed and nonsensical values all fall back to half-base.
+        assert_eq!(pyramid_height_blocks(None, 40.0, 1.0), 40);
+        let bad = "tall".to_string();
+        assert_eq!(pyramid_height_blocks(Some(&bad), 40.0, 1.0), 40);
+        let neg = "-12".to_string();
+        assert_eq!(pyramid_height_blocks(Some(&neg), 40.0, 1.0), 40);
+    }
+
+    #[test]
+    fn pyramid_height_has_a_visible_floor() {
+        // A tiny or heavily downscaled tomb still gets a recognisable shape.
+        let h = "2".to_string();
+        assert_eq!(pyramid_height_blocks(Some(&h), 1.0, 1.0), 3);
     }
 }

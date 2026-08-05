@@ -31,6 +31,20 @@ const LAND_COVER_CACHE_DIR: &str = "arnis-landcover-cache";
 /// ESA tile size in degrees (each tile covers a 3x3 degree area)
 const ESA_TILE_DEGREES: f64 = 3.0;
 
+/// Concurrent HTTP range requests for COG internal tiles.
+///
+/// Each internal tile is one small, independent range request, and a
+/// country-sized bbox needs thousands of them. They are latency-bound rather
+/// than bandwidth-bound, so fetching them one at a time leaves the link almost
+/// idle and makes downloads dominate total runtime. These run on a dedicated
+/// pool so blocking socket waits never occupy the global rayon workers used for
+/// world generation.
+const MAX_CONCURRENT_COG_FETCHES: usize = 32;
+
+/// Internal tiles fetched per batch. Caps how many decompressed tiles
+/// (tile_width * tile_height bytes each) are held in memory at once.
+const COG_FETCH_BATCH: usize = 256;
+
 // ─── Land cover class constants ────────────────────────────────────────────
 
 /// Tree cover (forests, dense tree canopy)
@@ -405,40 +419,68 @@ fn read_esa_tile_pixels(
     let itile_min_y = px_min_y / cog.tile_height;
     let itile_max_y = (px_max_y.saturating_sub(1)) / cog.tile_height;
 
-    // Step 6: Fetch and decode each needed internal tile
+    // Step 6: Collect the internal tiles overlapping the bbox, then fetch them
+    // in parallel batches. A country-sized area needs thousands of range
+    // requests; issued serially they dominate the whole generation.
+    let mut wanted: Vec<(u64, u64)> = Vec::new();
     for ity in itile_min_y..=itile_max_y {
         for itx in itile_min_x..=itile_max_x {
             let tile_index = (ity * tiles_across + itx) as usize;
             if tile_index >= cog.tile_offsets.len() || tile_index >= cog.tile_byte_counts.len() {
                 continue;
             }
-
-            let offset = cog.tile_offsets[tile_index];
-            let byte_count = cog.tile_byte_counts[tile_index];
-
-            if offset == 0 || byte_count == 0 {
-                continue; // Empty/missing tile
+            // Empty/missing tile
+            if cog.tile_offsets[tile_index] == 0 || cog.tile_byte_counts[tile_index] == 0 {
+                continue;
             }
+            wanted.push((itx, ity));
+        }
+    }
 
-            // Fetch the compressed tile data
-            let tile_cache_file = cache_dir.join(format!(
-                "{}_tile_{}_{}.bin",
-                cache_filename.replace("_header.bin", ""),
-                itx,
-                ity
-            ));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(MAX_CONCURRENT_COG_FETCHES)
+        .build()
+        .map_err(|e| format!("Failed to create land-cover fetch thread pool: {e}"))?;
 
-            let compressed_data = if tile_cache_file.exists() {
-                std::fs::read(&tile_cache_file)?
-            } else {
-                let data = fetch_range(client, url, offset, byte_count)?;
-                let _ = std::fs::write(&tile_cache_file, &data);
-                data
+    let cache_prefix = cache_filename.replace("_header.bin", "");
+    let pixel_count = (cog.tile_width * cog.tile_height) as usize;
+    let mut failed_tiles = 0usize;
+
+    for batch in wanted.chunks(COG_FETCH_BATCH) {
+        // Fetch + decompress concurrently; the grid write below stays serial so
+        // overlapping pixel-to-cell rounding can't race.
+        let decoded: Vec<Option<(u64, u64, Vec<u8>)>> = pool.install(|| {
+            batch
+                .par_iter()
+                .map(|&(itx, ity)| {
+                    let tile_index = (ity * tiles_across + itx) as usize;
+                    let offset = cog.tile_offsets[tile_index];
+                    let byte_count = cog.tile_byte_counts[tile_index];
+                    let tile_cache_file =
+                        cache_dir.join(format!("{cache_prefix}_tile_{itx}_{ity}.bin"));
+
+                    let compressed_data = if tile_cache_file.exists() {
+                        std::fs::read(&tile_cache_file).ok()?
+                    } else {
+                        let data = fetch_range(client, url, offset, byte_count).ok()?;
+                        let _ = std::fs::write(&tile_cache_file, &data);
+                        data
+                    };
+
+                    let pixels =
+                        decompress_tile(&compressed_data, pixel_count, cog.compression).ok()?;
+                    Some((itx, ity, pixels))
+                })
+                .collect()
+        });
+
+        for entry in decoded {
+            // A single unreachable internal tile leaves a hole that fill_gaps
+            // patches from its neighbours; that beats failing the whole area.
+            let Some((itx, ity, pixels)) = entry else {
+                failed_tiles += 1;
+                continue;
             };
-
-            // Decompress the tile
-            let pixel_count = (cog.tile_width * cog.tile_height) as usize;
-            let pixels = decompress_tile(&compressed_data, pixel_count, cog.compression)?;
 
             // Step 7: Map decompressed pixels into our grid
             let tile_pixel_x0 = itx * cog.tile_width;
@@ -489,6 +531,14 @@ fn read_esa_tile_pixels(
                 }
             }
         }
+    }
+
+    if failed_tiles > 0 {
+        eprintln!(
+            "Warning: {failed_tiles} of {} land cover tiles failed to load for {url}; \
+             gaps will be filled from neighbouring data",
+            wanted.len()
+        );
     }
 
     Ok(())

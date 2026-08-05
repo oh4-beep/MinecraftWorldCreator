@@ -21,7 +21,11 @@ const TERRARIUM_OFFSET: f64 = 32768.0;
 const MAX_ZOOM: u8 = 17;
 /// Pyramid floor; any land tile exists at z6, only mid-ocean is absent there.
 const MIN_ZOOM: u8 = 6;
-const MAX_CONCURRENT_DOWNLOADS: usize = 8;
+/// Tile fetches are latency-bound, not bandwidth-bound: at a country-sized bbox
+/// the pyramid runs into the thousands of tiles, and 8 at a time leaves the link
+/// mostly idle waiting on round trips. These run on their own pool, so the extra
+/// threads only ever block on sockets.
+const MAX_CONCURRENT_DOWNLOADS: usize = 32;
 /// Tile budget per fetch; zoom is lowered until the covering count fits.
 /// Worst case ~400 MB downloaded; decoding stays bounded by chunked sampling.
 const MAX_TILES_PER_FETCH: usize = 2048;
