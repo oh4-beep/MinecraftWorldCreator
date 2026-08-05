@@ -356,6 +356,167 @@ pub fn generate_pyramid(
     }
 }
 
+// ============================================================================
+// Amphitheatre Generation (building=amphitheatre)
+// ============================================================================
+
+/// Fraction of the ellipse radius where the arcaded outer wall begins.
+const AMPHI_WALL_R: f64 = 0.84;
+/// Fraction of the ellipse radius inside which the arena floor sits.
+const AMPHI_ARENA_R: f64 = 0.52;
+/// Target width of one arcade bay, in blocks. At real-world scale this puts
+/// ~77 arches around the Colosseum's outer wall, against 80 in the original.
+const AMPHI_BAY_WIDTH: f64 = 7.0;
+/// Arcade levels carved into the outer wall. The Colosseum has three tiers of
+/// arches under a solid attic storey, which the top quarter of the wall stands in for.
+const AMPHI_ARCADE_TIERS: i32 = 3;
+
+/// Height in blocks for an amphitheatre, from the mapped height when usable.
+///
+/// The Colosseum stands 48 m over a 156 m short axis — about 0.62 of its
+/// semi-minor axis — which is the fallback when nothing is mapped.
+fn amphitheatre_height_blocks(height_tag: Option<&String>, semi_minor: f64, scale: f64) -> i32 {
+    height_tag
+        .and_then(|h| h.trim_end_matches('m').trim().parse::<f64>().ok())
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .map(|h| h * scale)
+        .unwrap_or(semi_minor * 0.62)
+        .max(6.0) as i32
+}
+
+/// Whether a cell on the outer wall falls inside an arch opening.
+///
+/// `bay_frac` is the cell's position across one arcade bay (0..1) and
+/// `height_frac` its height within the tier (0..1). Arches are cut as a
+/// half-ellipse: full width at the springing line, narrowing to nothing at the
+/// crown, which is what gives the arcade its round-topped silhouette.
+fn in_arch_opening(bay_frac: f64, height_frac: f64) -> bool {
+    if !(0.0..1.0).contains(&height_frac) {
+        return false;
+    }
+    // Distance from the bay centre, 0 at the middle of the arch, 1 at the pier.
+    let from_centre = (bay_frac - 0.5).abs() * 2.0;
+    // Half-width of the opening at this height; the piers keep the rest.
+    let half_width = 0.62 * (1.0 - height_frac * height_frac).sqrt();
+    from_centre < half_width
+}
+
+/// Generate a Roman amphitheatre (`building=amphitheatre`).
+///
+/// Extruding the footprint turns the Colosseum into a solid elliptical lump.
+/// A real amphitheatre is concentric: an arcaded outer wall, banked seating
+/// (the cavea) stepping down behind it, and a flat sand arena in the middle.
+/// This rebuilds those three zones from the footprint's ellipse, so the shape
+/// reads correctly both from the ground and from the air.
+///
+/// Zones are keyed off the normalised elliptical radius, so the result follows
+/// whatever ellipse the footprint describes rather than assuming a circle —
+/// amphitheatres are consistently oval, the Colosseum markedly so (189 x 156 m).
+pub fn generate_amphitheatre(
+    editor: &mut WorldEditor,
+    element: &ProcessedWay,
+    args: &Args,
+    flood_fill_cache: &FloodFillCache,
+) {
+    if element.nodes.len() < 3 {
+        return;
+    }
+
+    let footprint = flood_fill_cache.get_or_compute(element, args.timeout.as_ref());
+    if footprint.is_empty() {
+        return;
+    }
+
+    // Sit the whole structure on the lowest ground it covers so it never floats.
+    let base_y = if args.terrain() {
+        footprint
+            .iter()
+            .map(|&(x, z)| editor.get_ground_level(x, z))
+            .min()
+            .unwrap_or(args.ground_level)
+    } else {
+        args.ground_level
+    };
+    let floor_y = base_y + 1;
+
+    let min_x = footprint.iter().map(|&(x, _)| x).min().unwrap();
+    let max_x = footprint.iter().map(|&(x, _)| x).max().unwrap();
+    let min_z = footprint.iter().map(|&(_, z)| z).min().unwrap();
+    let max_z = footprint.iter().map(|&(_, z)| z).max().unwrap();
+
+    let center_x = (min_x + max_x) as f64 / 2.0;
+    let center_z = (min_z + max_z) as f64 / 2.0;
+    let semi_x = ((max_x - min_x + 1) as f64 / 2.0).max(1.0);
+    let semi_z = ((max_z - min_z + 1) as f64 / 2.0).max(1.0);
+
+    let height = amphitheatre_height_blocks(
+        element.tags.get("height"),
+        semi_x.min(semi_z),
+        args.scale,
+    );
+
+    // One bay per ~7 blocks of perimeter keeps the arches a sensible size at any
+    // footprint. Clamped so tiny arenas still get a few, and huge ones stay sane.
+    let perimeter = std::f64::consts::PI * (semi_x + semi_z);
+    let bays = (perimeter / AMPHI_BAY_WIDTH).round().clamp(8.0, 120.0);
+    let tier_height = (height / (AMPHI_ARCADE_TIERS + 1)).max(3);
+
+    // The arena and the seating are driven by the ellipse rather than footprint
+    // membership: a multipolygon amphitheatre carries the arena as an inner ring,
+    // so those cells are absent from the footprint entirely.
+    for x in min_x..=max_x {
+        for z in min_z..=max_z {
+            let dx = (x as f64 - center_x) / semi_x;
+            let dz = (z as f64 - center_z) / semi_z;
+            let radius = (dx * dx + dz * dz).sqrt();
+            if radius > 1.0 {
+                continue;
+            }
+
+            if radius >= AMPHI_WALL_R {
+                // Outer arcade: solid travertine wall with tiers of arches cut out.
+                let theta = (z as f64 - center_z).atan2(x as f64 - center_x);
+                let bay_pos = (theta + std::f64::consts::PI) / (2.0 * std::f64::consts::PI) * bays;
+                let bay_frac = bay_pos.fract();
+
+                for dy in 0..height {
+                    let tier = dy / tier_height;
+                    let is_arcade = tier < AMPHI_ARCADE_TIERS;
+                    if is_arcade {
+                        let height_frac = (dy % tier_height) as f64 / tier_height as f64;
+                        if in_arch_opening(bay_frac, height_frac) {
+                            continue; // leave the arch open
+                        }
+                    }
+
+                    // Band the storeys with a plain course so the tiers read from a distance.
+                    let block = if dy > 0 && dy % tier_height == 0 {
+                        SANDSTONE
+                    } else {
+                        SMOOTH_SANDSTONE
+                    };
+                    editor.set_block_absolute(block, x, floor_y + dy, z, None, None);
+                }
+            } else if radius >= AMPHI_ARENA_R {
+                // Cavea: seating banked up from the arena rim towards the wall.
+                let across = (radius - AMPHI_ARENA_R) / (AMPHI_WALL_R - AMPHI_ARENA_R);
+                let seat_top = (height as f64 * 0.62 * across) as i32;
+                // Quantise to two-block steps so the rows are visible as seating.
+                let seat_top = (seat_top / 2) * 2;
+
+                for dy in 0..=seat_top {
+                    editor.set_block_absolute(SANDSTONE, x, floor_y + dy, z, None, None);
+                }
+                // Cap each row so the steps catch the light like worn stone benches.
+                editor.set_block_absolute(SMOOTH_SANDSTONE, x, floor_y + seat_top, z, None, None);
+            } else {
+                // Arena floor: sand, as it was laid over the hypogeum.
+                editor.set_block_absolute(SAND, x, floor_y, z, None, None);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +557,50 @@ mod tests {
         // A tiny or heavily downscaled tomb still gets a recognisable shape.
         let h = "2".to_string();
         assert_eq!(pyramid_height_blocks(Some(&h), 1.0, 1.0), 3);
+    }
+
+    #[test]
+    fn amphitheatre_height_follows_the_mapped_height() {
+        let h = "48".to_string();
+        assert_eq!(amphitheatre_height_blocks(Some(&h), 78.0, 1.0), 48);
+    }
+
+    #[test]
+    fn amphitheatre_height_falls_back_to_colosseum_proportions() {
+        // No height tag: 0.62 of the semi-minor axis, the Colosseum's own ratio.
+        assert_eq!(amphitheatre_height_blocks(None, 78.0, 1.0), 48);
+        let bad = "huge".to_string();
+        assert_eq!(amphitheatre_height_blocks(Some(&bad), 78.0, 1.0), 48);
+    }
+
+    #[test]
+    fn amphitheatre_height_scales_and_has_a_floor() {
+        let h = "48".to_string();
+        assert_eq!(amphitheatre_height_blocks(Some(&h), 39.0, 0.5), 24);
+        // A tiny arena still gets a wall worth walking through.
+        assert_eq!(amphitheatre_height_blocks(None, 1.0, 1.0), 6);
+    }
+
+    #[test]
+    fn arch_openings_are_widest_at_the_springing_and_close_at_the_crown() {
+        // Middle of the bay, low down: open.
+        assert!(in_arch_opening(0.5, 0.1));
+        // Same height, but against the pier: solid.
+        assert!(!in_arch_opening(0.02, 0.1));
+        // Near the crown the opening has narrowed to a sliver: dead centre is
+        // still open (that is the apex of the arch), but just off-centre is stone.
+        assert!(in_arch_opening(0.5, 0.999));
+        assert!(!in_arch_opening(0.6, 0.999));
+        // The arch narrows monotonically as it rises.
+        let low = (0..100).filter(|i| in_arch_opening(*i as f64 / 100.0, 0.1)).count();
+        let high = (0..100).filter(|i| in_arch_opening(*i as f64 / 100.0, 0.9)).count();
+        assert!(high < low, "arch should narrow toward the crown: {high} !< {low}");
+    }
+
+    #[test]
+    fn arch_openings_reject_out_of_range_heights() {
+        // Above the tier or below its base is wall, never an opening.
+        assert!(!in_arch_opening(0.5, 1.0));
+        assert!(!in_arch_opening(0.5, -0.1));
     }
 }

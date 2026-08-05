@@ -4713,6 +4713,15 @@ pub fn generate_buildings(
         return;
     }
 
+    // Intercept building=amphitheatre: an arcaded ring with banked seating and an
+    // arena, rather than the solid elliptical lump a plain extrusion produces.
+    if element.tags.get("building").map(|v| v.as_str()) == Some("amphitheatre")
+        || element.tags.get("archaeological_site").map(|v| v.as_str()) == Some("amphitheatre")
+    {
+        historic::generate_amphitheatre(editor, element, args, flood_fill_cache);
+        return;
+    }
+
     // Parse vertical offset: min_height (meters) takes priority, then
     // building:min_level (floor count).  This lifts the structure off the
     // ground for elevated building:parts such as observation-wheel capsules.

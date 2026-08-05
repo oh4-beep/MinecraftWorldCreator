@@ -50,6 +50,14 @@ pub struct Ground {
 /// Climatic snow line in metres by absolute latitude, piecewise-linear through
 /// the cited anchors: equator 4500, subtropics (25 deg) 5700, mid-latitudes
 /// (46 deg) 3000, poles 0. Source: Wikipedia "Snow line".
+/// Whether a land cover class is open water a player would spawn floating in.
+///
+/// Wetland and mangrove are deliberately not included: they render as walkable
+/// ground with shallow patches, so they are a fine place to arrive.
+fn is_open_water(class: u8) -> bool {
+    class == land_cover::LC_WATER
+}
+
 fn snow_line_meters(lat_deg: f64) -> f64 {
     let a = lat_deg.abs().min(90.0);
     if a <= 25.0 {
@@ -380,6 +388,59 @@ impl Ground {
         } else {
             0
         }
+    }
+
+    /// Nearest point to `preferred` that isn't open water.
+    ///
+    /// The default spawn sits at a corner of the selected area. For a coastal
+    /// city that corner is routinely open sea — the player then arrives
+    /// kilometres offshore with water in every direction and no land in sight,
+    /// which reads as "the generator turned everything into water" even though
+    /// the city rendered correctly further inland.
+    ///
+    /// Walks outward in rings and returns the first dry cell. Coordinates are
+    /// relative to the bbox origin, matching [`Self::cover_class`]. Returns
+    /// `preferred` unchanged when there is no land cover data, when it is
+    /// already dry, or when the whole area genuinely is water.
+    pub fn nearest_dry_point(&self, preferred: XZPoint) -> XZPoint {
+        if !self.has_land_cover() || !is_open_water(self.cover_class(preferred)) {
+            return preferred;
+        }
+
+        let (world_w, world_h) = self.world_dims();
+        let (max_x, max_z) = (world_w.saturating_sub(1) as i32, world_h.saturating_sub(1) as i32);
+
+        // Sample coarsely: land cover is 10 m data, so a finer walk costs time
+        // without finding anything a coarse one would miss. The shoreline is
+        // then approached in whatever direction the ring hit it.
+        let stride = (max_x.max(max_z) / 256).clamp(4, 64);
+        let limit = max_x.max(max_z);
+
+        let mut radius = stride;
+        while radius <= limit {
+            // Perimeter of the square ring at `radius`, clamped to the world.
+            let mut candidates: Vec<XZPoint> = Vec::new();
+            let mut offset = -radius;
+            while offset <= radius {
+                candidates.push(XZPoint::new(preferred.x + offset, preferred.z - radius));
+                candidates.push(XZPoint::new(preferred.x + offset, preferred.z + radius));
+                candidates.push(XZPoint::new(preferred.x - radius, preferred.z + offset));
+                candidates.push(XZPoint::new(preferred.x + radius, preferred.z + offset));
+                offset += stride;
+            }
+
+            for c in candidates {
+                if c.x < 0 || c.z < 0 || c.x > max_x || c.z > max_z {
+                    continue;
+                }
+                if !is_open_water(self.cover_class(c)) {
+                    return c;
+                }
+            }
+            radius += stride;
+        }
+
+        preferred
     }
 
     /// Returns the water distance-to-shore value at the given coordinates.
@@ -849,6 +910,76 @@ mod tests {
         // Out-of-range coords clamp to the last grid cell instead of panicking.
         assert_eq!(ground.cover_class(XZPoint::new(1000, 1000)), 10);
         assert_eq!(ground.water_distance(XZPoint::new(1000, 1000)), 0);
+    }
+
+    // A coastal selection must not strand the spawn out at sea.
+    #[test]
+    fn spawn_moves_off_open_water_to_the_nearest_land() {
+        use crate::land_cover::{LandCoverData, LC_BUILT_UP, LC_WATER};
+        // West half sea, east half city — the shape of any coastal bbox.
+        let grid: Vec<Vec<u8>> = (0..64)
+            .map(|_| {
+                (0..64)
+                    .map(|x| if x < 32 { LC_WATER } else { LC_BUILT_UP })
+                    .collect()
+            })
+            .collect();
+        let lc = LandCoverData {
+            grid,
+            water_distance: vec![vec![0; 64]; 64],
+            water_blend_cache: once_cell::sync::OnceCell::new(),
+            width: 64,
+            height: 64,
+        };
+        let ground = Ground::new_flat_land_cover_test(lc, 64, 64);
+
+        // The default corner spawn is out at sea; it must be relocated to land.
+        let corner = XZPoint::new(1, 1);
+        assert_eq!(ground.cover_class(corner), LC_WATER);
+        let dry = ground.nearest_dry_point(corner);
+        assert_ne!(dry, corner);
+        assert_eq!(ground.cover_class(dry), LC_BUILT_UP);
+        // Stays inside the world.
+        assert!(dry.x >= 0 && dry.x < 64 && dry.z >= 0 && dry.z < 64);
+    }
+
+    #[test]
+    fn spawn_on_land_is_left_untouched() {
+        use crate::land_cover::{LandCoverData, LC_BUILT_UP};
+        let lc = LandCoverData {
+            grid: vec![vec![LC_BUILT_UP; 32]; 32],
+            water_distance: vec![vec![0; 32]; 32],
+            water_blend_cache: once_cell::sync::OnceCell::new(),
+            width: 32,
+            height: 32,
+        };
+        let ground = Ground::new_flat_land_cover_test(lc, 32, 32);
+        // An inland city keeps Arnis's corner framing exactly as before.
+        let corner = XZPoint::new(1, 1);
+        assert_eq!(ground.nearest_dry_point(corner), corner);
+    }
+
+    #[test]
+    fn spawn_is_unchanged_when_everything_is_water() {
+        use crate::land_cover::{LandCoverData, LC_WATER};
+        let lc = LandCoverData {
+            grid: vec![vec![LC_WATER; 32]; 32],
+            water_distance: vec![vec![1; 32]; 32],
+            water_blend_cache: once_cell::sync::OnceCell::new(),
+            width: 32,
+            height: 32,
+        };
+        let ground = Ground::new_flat_land_cover_test(lc, 32, 32);
+        // Mid-ocean selection: nothing to move to, so don't loop forever.
+        let p = XZPoint::new(4, 4);
+        assert_eq!(ground.nearest_dry_point(p), p);
+    }
+
+    #[test]
+    fn spawn_search_is_a_noop_without_land_cover() {
+        let ground = ground_with(vec![vec![5.0; 16]; 16]);
+        let p = XZPoint::new(3, 3);
+        assert_eq!(ground.nearest_dry_point(p), p);
     }
 
     // Water snaps to the local floor over small DEM steps, but not across a real cliff.

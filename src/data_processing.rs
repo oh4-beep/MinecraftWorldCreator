@@ -1223,6 +1223,29 @@ pub fn generate_world_with_options(
 
     emit_gui_progress_update(99.0, "Finalizing world...");
 
+    // Arnis spawns the player at a corner of the selected area. On a coastal
+    // city that corner is often open sea, and the player arrives kilometres
+    // offshore with nothing but water in sight. Nudge the default spawn to the
+    // nearest dry land; an explicitly chosen spawn point is left alone.
+    if world_format == WorldFormat::JavaAnvil && options.spawn_point.is_none() {
+        if let Some((sx, sz)) = crate::map_item::read_spawn_xz(&output_path) {
+            let preferred = crate::coordinate_system::cartesian::XZPoint::new(
+                sx - xzbbox.min_x(),
+                sz - xzbbox.min_z(),
+            );
+            let dry = ground.nearest_dry_point(preferred);
+            if dry != preferred {
+                let (nx, nz) = (dry.x + xzbbox.min_x(), dry.z + xzbbox.min_z());
+                println!("Spawn moved out of open water to {nx}, {nz}");
+                if let Err(e) =
+                    crate::world_utils::set_spawn_in_level_dat(&output_path, nx, 150, nz)
+                {
+                    eprintln!("Warning: Failed to move spawn out of water: {e}");
+                }
+            }
+        }
+    }
+
     if world_format == WorldFormat::JavaAnvil {
         if let Err(e) = crate::world_utils::apply_java_world_settings(
             &output_path,
