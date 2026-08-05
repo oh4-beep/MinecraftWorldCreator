@@ -1231,6 +1231,36 @@ pub fn generate_world_with_options(
         ) {
             eprintln!("Warning: Failed to apply world settings: {e}");
         }
+
+        // Make the generated area the whole world: void beyond it, border around it.
+        match crate::world_utils::confine_world_to_generated_region(
+            &output_path,
+            xzbbox.min_x(),
+            xzbbox.max_x(),
+            xzbbox.min_z(),
+            xzbbox.max_z(),
+        ) {
+            Ok(size) => println!("World border set to {size:.0} blocks; everything beyond it is void"),
+            Err(e) => eprintln!("Warning: Failed to confine world to the generated area: {e}"),
+        }
+    }
+
+    // The GUI runs its own terrain-height spawn pass below. CLI builds don't
+    // compile that module, so place the spawn on the surface here — otherwise it
+    // keeps the template's Y and ends up buried in the stone column.
+    #[cfg(not(feature = "gui"))]
+    if world_format == WorldFormat::JavaAnvil {
+        if let Some((sx, sz)) = crate::map_item::read_spawn_xz(&output_path) {
+            let surface = ground.level(crate::coordinate_system::cartesian::XZPoint::new(
+                sx - xzbbox.min_x(),
+                sz - xzbbox.min_z(),
+            ));
+            if let Err(e) =
+                crate::world_utils::set_spawn_in_level_dat(&output_path, sx, surface + 3, sz)
+            {
+                eprintln!("Warning: Failed to set spawn point: {e}");
+            }
+        }
     }
 
     // Update player spawn Y coordinate based on terrain height after generation

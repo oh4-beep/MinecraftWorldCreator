@@ -1620,7 +1620,9 @@ async function startGeneration() {
     var scale = parseFloat(document.getElementById("scale-value-slider").value);
     // var ground_level = parseInt(document.getElementById("ground-level").value, 10);
     // DEPRECATED: Ground level input removed from UI
-    var ground_level = -62;
+    // Vanilla sea level: leaves a full stone column below the surface to mine
+    // through, and 256 blocks of build height above it.
+    var ground_level = 63;
 
     // Validate ground_level
     ground_level = isNaN(ground_level) || ground_level < -62 ? -62 : ground_level;

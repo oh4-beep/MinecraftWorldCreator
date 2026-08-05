@@ -2,6 +2,7 @@ use crate::coordinate_system::geographic::LLBBox;
 use crate::retrieve_data;
 use fastnbt::Value;
 use flate2::read::GzDecoder;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::{fs, io::Write};
@@ -397,6 +398,186 @@ pub fn apply_java_world_settings(
     Ok(())
 }
 
+/// How far inside the world border the spawn point is kept, in blocks.
+/// Spawning flush against the border pushes the player straight into the
+/// warning overlay and, with any spawn scatter, occasionally past it.
+const SPAWN_BORDER_MARGIN: f64 = 8.0;
+
+/// Makes the generated region the entire playable world.
+///
+/// Arnis writes the chunks covering the selected area; Minecraft generates
+/// everything else on demand. Two `level.dat` edits turn that into a
+/// self-contained island:
+///
+/// 1. **Void generator.** The Overworld generator is swapped from the bundled
+///    superflat preset (2 layers of dirt + grass, extending forever) to a flat
+///    generator that lays down a single layer of air on the void biome. Chunks
+///    Arnis already wrote are untouched — they keep their terrain, biomes and
+///    blocks — but every chunk beyond them now generates as empty space instead
+///    of an endless plain.
+/// 2. **World border.** The vanilla border is clamped to the generated region,
+///    so the player is fenced in well before reaching that void.
+///
+/// Minecraft's border is always square, so for a non-square region it is
+/// *inscribed* — sized to the shorter side. Sizing it to the longer side would
+/// leave void inside the border, which is an unfenced drop to the death plane.
+///
+/// The world spawn is clamped into the border as part of the same pass: the
+/// default spawn sits at a corner of the region, which lands on or outside an
+/// inscribed border.
+///
+/// Returns the border edge length in blocks.
+pub fn confine_world_to_generated_region(
+    world_path: &Path,
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+) -> Result<f64, String> {
+    let level_path = world_path.join("level.dat");
+    if !level_path.exists() {
+        return Err(format!("level.dat not found at {level_path:?}"));
+    }
+
+    let raw = fs::read(&level_path).map_err(|e| format!("Failed to read level.dat: {e}"))?;
+    let mut decoder = GzDecoder::new(raw.as_slice());
+    let mut decompressed = Vec::new();
+    decoder
+        .read_to_end(&mut decompressed)
+        .map_err(|e| format!("Failed to decompress level.dat: {e}"))?;
+
+    let mut root: Value = fastnbt::from_bytes(&decompressed)
+        .map_err(|e| format!("Failed to parse level.dat NBT: {e}"))?;
+
+    // Block column [min..=max] covers the continuous span [min, max + 1).
+    let center_x = (min_x as f64 + max_x as f64 + 1.0) / 2.0;
+    let center_z = (min_z as f64 + max_z as f64 + 1.0) / 2.0;
+    let width = (max_x - min_x + 1) as f64;
+    let depth = (max_z - min_z + 1) as f64;
+    let size = width.min(depth).max(1.0);
+
+    {
+        let data = match root {
+            Value::Compound(ref mut r) => match r.get_mut("Data") {
+                Some(Value::Compound(ref mut d)) => d,
+                _ => return Err("level.dat missing Data compound".to_string()),
+            },
+            _ => return Err("level.dat root is not a compound".to_string()),
+        };
+
+        data.insert("BorderCenterX".to_string(), Value::Double(center_x));
+        data.insert("BorderCenterZ".to_string(), Value::Double(center_z));
+        data.insert("BorderSize".to_string(), Value::Double(size));
+        // The lerp target has to track the size, or the border animates itself
+        // back out to the template's 59,999,968-block default on world load.
+        data.insert("BorderSizeLerpTarget".to_string(), Value::Double(size));
+        data.insert("BorderSizeLerpTime".to_string(), Value::Long(0));
+
+        set_overworld_generator_to_void(data)?;
+        clamp_spawn_to_border(data, center_x, center_z, size);
+    }
+
+    let serialized =
+        fastnbt::to_bytes(&root).map_err(|e| format!("Failed to serialize level.dat: {e}"))?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(&serialized)
+        .map_err(|e| format!("Failed to compress level.dat: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("Failed to finalize level.dat compression: {e}"))?;
+    fs::write(&level_path, compressed).map_err(|e| format!("Failed to write level.dat: {e}"))?;
+
+    Ok(size)
+}
+
+/// Replaces the Overworld generator with one that produces nothing, matching
+/// vanilla's "The Void" superflat preset.
+fn set_overworld_generator_to_void(data: &mut HashMap<String, Value>) -> Result<(), String> {
+    let dimensions = match data.get_mut("WorldGenSettings") {
+        Some(Value::Compound(ref mut wgs)) => match wgs.get_mut("dimensions") {
+            Some(Value::Compound(ref mut dims)) => dims,
+            _ => return Err("level.dat WorldGenSettings has no dimensions compound".to_string()),
+        },
+        _ => return Err("level.dat has no WorldGenSettings compound".to_string()),
+    };
+
+    let overworld = match dimensions.get_mut("minecraft:overworld") {
+        Some(Value::Compound(ref mut ow)) => ow,
+        _ => return Err("level.dat has no minecraft:overworld dimension".to_string()),
+    };
+
+    // One layer of air: the generator still runs, and lays down nothing.
+    let mut layer: HashMap<String, Value> = HashMap::new();
+    layer.insert(
+        "block".to_string(),
+        Value::String("minecraft:air".to_string()),
+    );
+    layer.insert("height".to_string(), Value::Int(1));
+
+    let mut settings: HashMap<String, Value> = HashMap::new();
+    settings.insert(
+        "biome".to_string(),
+        Value::String("minecraft:the_void".to_string()),
+    );
+    settings.insert(
+        "layers".to_string(),
+        Value::List(vec![Value::Compound(layer)]),
+    );
+    // No strongholds, villages, lakes or decoration outside the generated area.
+    settings.insert("structure_overrides".to_string(), Value::List(Vec::new()));
+    settings.insert("features".to_string(), Value::Byte(0));
+    settings.insert("lakes".to_string(), Value::Byte(0));
+
+    let mut generator: HashMap<String, Value> = HashMap::new();
+    generator.insert(
+        "type".to_string(),
+        Value::String("minecraft:flat".to_string()),
+    );
+    generator.insert("settings".to_string(), Value::Compound(settings));
+
+    overworld.insert("generator".to_string(), Value::Compound(generator));
+    Ok(())
+}
+
+/// Pulls the world spawn (and the player, if the template carries one) inside
+/// the border. Y is left alone — terrain height is applied in a later pass.
+fn clamp_spawn_to_border(
+    data: &mut HashMap<String, Value>,
+    center_x: f64,
+    center_z: f64,
+    size: f64,
+) {
+    // Keep a margin, but never invert the range on a tiny generation.
+    let reach = (size / 2.0 - SPAWN_BORDER_MARGIN).max(0.0);
+    let clamp = |v: f64, center: f64| v.clamp(center - reach, center + reach);
+
+    let spawn_x = match data.get("SpawnX") {
+        Some(Value::Int(v)) => clamp(*v as f64, center_x),
+        _ => center_x,
+    };
+    let spawn_z = match data.get("SpawnZ") {
+        Some(Value::Int(v)) => clamp(*v as f64, center_z),
+        _ => center_z,
+    };
+
+    data.insert("SpawnX".to_string(), Value::Int(spawn_x.floor() as i32));
+    data.insert("SpawnZ".to_string(), Value::Int(spawn_z.floor() as i32));
+
+    if let Some(Value::Compound(ref mut player)) = data.get_mut("Player") {
+        if let Some(Value::List(ref mut pos)) = player.get_mut("Pos") {
+            if pos.len() >= 3 {
+                if let Some(Value::Double(ref mut px)) = pos.get_mut(0) {
+                    *px = spawn_x;
+                }
+                if let Some(Value::Double(ref mut pz)) = pos.get_mut(2) {
+                    *pz = spawn_z;
+                }
+            }
+        }
+    }
+}
+
 /// Sets the player spawn point in an existing Java Edition level.dat file.
 ///
 /// Updates both the world spawn point (SpawnX/SpawnY/SpawnZ) and the player
@@ -510,5 +691,158 @@ mod tests {
         if let Some(Value::Compound(player)) = data.get("Player") {
             assert_eq!(player.get("playerGameType"), Some(&Value::Int(0)));
         }
+    }
+
+    /// Reads back the `Data` compound of a world's level.dat.
+    fn read_level_data(world: &Path) -> HashMap<String, Value> {
+        let raw = fs::read(world.join("level.dat")).unwrap();
+        let mut decompressed = Vec::new();
+        GzDecoder::new(raw.as_slice())
+            .read_to_end(&mut decompressed)
+            .unwrap();
+        let root: Value = fastnbt::from_bytes(&decompressed).unwrap();
+        let Value::Compound(root) = root else {
+            panic!("root not a compound");
+        };
+        let Some(Value::Compound(data)) = root.get("Data") else {
+            panic!("missing Data");
+        };
+        data.clone()
+    }
+
+    #[test]
+    fn confine_world_sets_border_around_the_generated_region() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+
+        // 400 x 600 region: the border inscribes to the shorter side.
+        let size = confine_world_to_generated_region(&world, 0, 399, 0, 599).unwrap();
+        assert_eq!(size, 400.0);
+
+        let data = read_level_data(&world);
+        assert_eq!(data.get("BorderSize"), Some(&Value::Double(400.0)));
+        // Without a matching lerp target the border animates back to the default.
+        assert_eq!(data.get("BorderSizeLerpTarget"), Some(&Value::Double(400.0)));
+        assert_eq!(data.get("BorderCenterX"), Some(&Value::Double(200.0)));
+        assert_eq!(data.get("BorderCenterZ"), Some(&Value::Double(300.0)));
+    }
+
+    #[test]
+    fn confine_world_replaces_the_superflat_generator_with_void() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+
+        // The bundled template ships the dirt + grass superflat preset.
+        let before = read_level_data(&world);
+        let Some(Value::Compound(wgs)) = before.get("WorldGenSettings") else {
+            panic!("missing WorldGenSettings");
+        };
+        let Some(Value::Compound(dims)) = wgs.get("dimensions") else {
+            panic!("missing dimensions");
+        };
+        let Some(Value::Compound(ow)) = dims.get("minecraft:overworld") else {
+            panic!("missing overworld");
+        };
+        let Some(Value::Compound(gen)) = ow.get("generator") else {
+            panic!("missing generator");
+        };
+        let Some(Value::Compound(settings)) = gen.get("settings") else {
+            panic!("missing generator settings");
+        };
+        let Some(Value::List(layers)) = settings.get("layers") else {
+            panic!("missing layers");
+        };
+        assert_eq!(layers.len(), 2, "template should start as a 2-layer flat world");
+
+        confine_world_to_generated_region(&world, 0, 255, 0, 255).unwrap();
+
+        let after = read_level_data(&world);
+        let Some(Value::Compound(wgs)) = after.get("WorldGenSettings") else {
+            panic!("missing WorldGenSettings");
+        };
+        let Some(Value::Compound(dims)) = wgs.get("dimensions") else {
+            panic!("missing dimensions");
+        };
+        let Some(Value::Compound(ow)) = dims.get("minecraft:overworld") else {
+            panic!("missing overworld");
+        };
+        let Some(Value::Compound(gen)) = ow.get("generator") else {
+            panic!("missing generator");
+        };
+        // Still a flat generator, but one that lays down nothing.
+        assert_eq!(
+            gen.get("type"),
+            Some(&Value::String("minecraft:flat".to_string()))
+        );
+        let Some(Value::Compound(settings)) = gen.get("settings") else {
+            panic!("missing generator settings");
+        };
+        assert_eq!(
+            settings.get("biome"),
+            Some(&Value::String("minecraft:the_void".to_string()))
+        );
+        assert_eq!(settings.get("features"), Some(&Value::Byte(0)));
+        assert_eq!(settings.get("lakes"), Some(&Value::Byte(0)));
+        assert_eq!(settings.get("structure_overrides"), Some(&Value::List(vec![])));
+        let Some(Value::List(layers)) = settings.get("layers") else {
+            panic!("missing layers");
+        };
+        assert_eq!(layers.len(), 1);
+        let Value::Compound(layer) = &layers[0] else {
+            panic!("layer not a compound");
+        };
+        assert_eq!(
+            layer.get("block"),
+            Some(&Value::String("minecraft:air".to_string()))
+        );
+
+        // The Nether and End are left on their vanilla generators.
+        let Some(Value::Compound(nether)) = dims.get("minecraft:the_nether") else {
+            panic!("missing nether");
+        };
+        let Some(Value::Compound(nether_gen)) = nether.get("generator") else {
+            panic!("missing nether generator");
+        };
+        assert_eq!(
+            nether_gen.get("type"),
+            Some(&Value::String("minecraft:noise".to_string()))
+        );
+    }
+
+    #[test]
+    fn confine_world_pulls_the_corner_spawn_inside_the_border() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+
+        // Arnis spawns the player one block in from the region's corner, which
+        // sits on the border once the world is fenced in.
+        set_spawn_in_level_dat(&world, 1, 100, 1).unwrap();
+        confine_world_to_generated_region(&world, 0, 999, 0, 999).unwrap();
+
+        let data = read_level_data(&world);
+        let Some(Value::Int(spawn_x)) = data.get("SpawnX") else {
+            panic!("missing SpawnX");
+        };
+        let Some(Value::Int(spawn_z)) = data.get("SpawnZ") else {
+            panic!("missing SpawnZ");
+        };
+        // Border spans [0, 1000); the spawn is pulled to the margin.
+        assert_eq!(*spawn_x, SPAWN_BORDER_MARGIN as i32);
+        assert_eq!(*spawn_z, SPAWN_BORDER_MARGIN as i32);
+        // Y is owned by the later terrain-height pass.
+        assert_eq!(data.get("SpawnY"), Some(&Value::Int(100)));
+    }
+
+    #[test]
+    fn confine_world_leaves_an_already_central_spawn_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = PathBuf::from(create_new_world(tmp.path()).unwrap());
+
+        set_spawn_in_level_dat(&world, 500, 80, 500).unwrap();
+        confine_world_to_generated_region(&world, 0, 999, 0, 999).unwrap();
+
+        let data = read_level_data(&world);
+        assert_eq!(data.get("SpawnX"), Some(&Value::Int(500)));
+        assert_eq!(data.get("SpawnZ"), Some(&Value::Int(500)));
     }
 }

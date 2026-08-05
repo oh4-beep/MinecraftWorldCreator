@@ -46,8 +46,10 @@ pub struct Args {
     #[arg(long, default_value = "local")]
     pub projection: crate::projection::ProjectionKind,
 
-    /// Ground level to use in the Minecraft world
-    #[arg(long, default_value_t = -62)]
+    /// Y level of the lowest terrain in the generated world. Defaults to vanilla sea
+    /// level, which leaves a full 127-block stone column underneath for mining while
+    /// still keeping 256 blocks of build height above.
+    #[arg(long, default_value_t = 63)]
     pub ground_level: i32,
 
     /// What to generate, mirroring the GUI's generation mode dropdown:
@@ -66,8 +68,10 @@ pub struct Args {
     #[arg(long, default_value_t = false, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub interior: bool,
 
-    /// Enable filling ground (optional)
-    #[arg(long, default_value_t = false)]
+    /// Fill the ground under the surface with stone, ore veins and a bedrock floor.
+    /// On by default so the generated world is minable; pass --fillground=false for a
+    /// hollow shell that generates faster and takes less disk space.
+    #[arg(long, default_value_t = true, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub fillground: bool,
 
     /// Use the legacy procedural trees instead of the bundled schematic tree pack.
