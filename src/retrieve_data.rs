@@ -4,6 +4,7 @@ use crate::progress::{emit_gui_error, emit_gui_progress_update, is_running_with_
 #[cfg(feature = "gui")]
 use crate::telemetry::{send_log, LogLevel};
 use colored::Colorize;
+use rayon::prelude::*;
 use rand::prelude::SliceRandom;
 use rand::Rng;
 use reqwest::blocking::Client;
@@ -122,7 +123,154 @@ pub fn fetch_data_from_file(file: &str) -> Result<OsmData, Box<dyn std::error::E
 }
 
 /// Main function to fetch data
+/// Largest span, in degrees, sent to Overpass in a single query.
+///
+/// The query selects every way in the box, not only tagged ones, and Overpass
+/// builds the whole result in memory. Past roughly this span the server aborts
+/// with an out-of-memory remark and the run fails outright — which is what a
+/// city-region selection used to hit. Anything larger is fetched as a grid.
+/// 0.1 deg is about 11 km of latitude, comfortably inside what the public
+/// instances serve.
+const MAX_QUERY_SPAN_DEG: f64 = 0.1;
+
+/// Concurrent Overpass queries when an area is split into a grid.
+///
+/// Deliberately small. The public instances allow only a couple of slots per
+/// client, and a wider pool just converts the old out-of-memory failure into
+/// rate-limit rejections.
+const OVERPASS_TILE_CONCURRENCY: usize = 3;
+
+/// Splits a bbox into a grid of query-sized tiles, or returns it unchanged when
+/// it already fits. Tiles are equal-sized so no single query is near the limit.
+fn split_bbox_for_overpass(bbox: &LLBBox) -> Vec<LLBBox> {
+    let lat_span = bbox.max().lat() - bbox.min().lat();
+    let lng_span = bbox.max().lng() - bbox.min().lng();
+
+    // Nudge before rounding up: a span that is an exact multiple of the limit
+    // lands a hair above it in binary floating point, which would otherwise add
+    // a whole extra row or column of queries (0.2 deg asking for 3 rows, not 2).
+    const EPS: f64 = 1e-9;
+    let rows = (lat_span / MAX_QUERY_SPAN_DEG - EPS).ceil().max(1.0) as usize;
+    let cols = (lng_span / MAX_QUERY_SPAN_DEG - EPS).ceil().max(1.0) as usize;
+    if rows <= 1 && cols <= 1 {
+        return vec![*bbox];
+    }
+
+    let lat_step = lat_span / rows as f64;
+    let lng_step = lng_span / cols as f64;
+    let mut tiles = Vec::with_capacity(rows * cols);
+    for row in 0..rows {
+        for col in 0..cols {
+            let min_lat = bbox.min().lat() + lat_step * row as f64;
+            let min_lng = bbox.min().lng() + lng_step * col as f64;
+            // Pin the far edges to the original bounds so rounding can't leave a seam.
+            let max_lat = if row + 1 == rows {
+                bbox.max().lat()
+            } else {
+                min_lat + lat_step
+            };
+            let max_lng = if col + 1 == cols {
+                bbox.max().lng()
+            } else {
+                min_lng + lng_step
+            };
+            if let Ok(tile) = LLBBox::new(min_lat, min_lng, max_lat, max_lng) {
+                tiles.push(tile);
+            }
+        }
+    }
+
+    if tiles.is_empty() {
+        vec![*bbox]
+    } else {
+        tiles
+    }
+}
+
+/// Fetch OSM data for an area, splitting oversized areas across several queries.
 pub fn fetch_data_from_overpass(
+    bbox: LLBBox,
+    debug: bool,
+    download_method: &str,
+    save_file: Option<&str>,
+) -> Result<OsmData, Box<dyn std::error::Error>> {
+    let tiles = split_bbox_for_overpass(&bbox);
+    if tiles.len() == 1 {
+        return fetch_bbox_from_overpass(bbox, debug, download_method, save_file);
+    }
+
+    println!("{} Fetching data...", "[1/7]".bold());
+    println!(
+        "  Area is larger than one Overpass query allows; splitting into {} queries...",
+        tiles.len()
+    );
+    emit_gui_progress_update(1.0, "Downloading data...");
+
+    if save_file.is_some() {
+        eprintln!(
+            "Warning: --save-json-file captures a single query; skipping it for this tiled fetch."
+        );
+    }
+
+    // A few at a time, not the whole grid: Overpass instances allow very few
+    // concurrent slots per client, and each query already picks from a rotating
+    // set of servers, so a narrow pool spreads the load without trading the
+    // out-of-memory failure for rate-limit rejections.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(OVERPASS_TILE_CONCURRENCY.min(tiles.len()))
+        .build()
+        .map_err(|e| format!("Failed to create Overpass fetch pool: {e}"))?;
+
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let total = tiles.len();
+    let results: Vec<Result<OsmData, String>> = pool.install(|| {
+        tiles
+            .par_iter()
+            .map(|tile| {
+                let outcome = fetch_bbox_from_overpass(*tile, debug, download_method, None)
+                    .map_err(|e| e.to_string());
+                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                println!("  Query {n}/{total} done");
+                emit_gui_progress_update(
+                    1.0 + 7.0 * (n as f64 / total as f64),
+                    "Downloading data...",
+                );
+                outcome
+            })
+            .collect()
+    });
+
+    let mut parts: Vec<OsmData> = Vec::with_capacity(tiles.len());
+    let mut failures: Vec<String> = Vec::new();
+    for result in results {
+        match result {
+            Ok(data) => parts.push(data),
+            Err(e) => failures.push(e),
+        }
+    }
+
+    if parts.is_empty() {
+        let detail = failures.first().cloned().unwrap_or_default();
+        return Err(format!("All {} area queries failed: {detail}", tiles.len()).into());
+    }
+    if !failures.is_empty() {
+        // Partial data leaves visible gaps, so say so rather than failing silently.
+        eprintln!(
+            "{}",
+            format!(
+                "Warning: {} of {} area queries failed; parts of the map will be missing.",
+                failures.len(),
+                tiles.len()
+            )
+            .yellow()
+            .bold()
+        );
+    }
+
+    Ok(OsmData::merged(parts))
+}
+
+fn fetch_bbox_from_overpass(
     bbox: LLBBox,
     debug: bool,
     download_method: &str,
@@ -397,4 +545,66 @@ pub fn fetch_area_name(lat: f64, lon: f64) -> Result<Option<String>, Box<dyn std
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bbox(min_lat: f64, min_lng: f64, max_lat: f64, max_lng: f64) -> LLBBox {
+        LLBBox::new(min_lat, min_lng, max_lat, max_lng).unwrap()
+    }
+
+    #[test]
+    fn a_city_sized_area_stays_a_single_query() {
+        // Roughly the Eiffel Tower and the Champ de Mars.
+        let tiles = split_bbox_for_overpass(&bbox(48.851, 2.288, 48.862, 2.303));
+        assert_eq!(tiles.len(), 1);
+    }
+
+    #[test]
+    fn an_exact_multiple_of_the_limit_does_not_over_split() {
+        // 0.2 deg is exactly two spans; in binary floating point the division
+        // lands just above 2.0, which used to round up to a third row.
+        let tiles = split_bbox_for_overpass(&bbox(48.8, 2.25, 49.0, 2.45));
+        assert_eq!(tiles.len(), 4, "expected 2x2, got {}", tiles.len());
+    }
+
+    #[test]
+    fn a_large_area_splits_and_covers_the_whole_bbox() {
+        let area = bbox(48.7, 2.1, 49.0, 2.6);
+        let tiles = split_bbox_for_overpass(&area);
+        assert_eq!(tiles.len(), 3 * 5);
+
+        // The union of the tiles must reach every edge of the original area,
+        // or the seams would silently drop map data.
+        let min_lat = tiles.iter().map(|t| t.min().lat()).fold(f64::MAX, f64::min);
+        let max_lat = tiles.iter().map(|t| t.max().lat()).fold(f64::MIN, f64::max);
+        let min_lng = tiles.iter().map(|t| t.min().lng()).fold(f64::MAX, f64::min);
+        let max_lng = tiles.iter().map(|t| t.max().lng()).fold(f64::MIN, f64::max);
+        assert!((min_lat - area.min().lat()).abs() < 1e-9);
+        assert!((max_lat - area.max().lat()).abs() < 1e-9);
+        assert!((min_lng - area.min().lng()).abs() < 1e-9);
+        assert!((max_lng - area.max().lng()).abs() < 1e-9);
+
+        // No tile may exceed the query limit in either direction.
+        for t in &tiles {
+            assert!(t.max().lat() - t.min().lat() <= MAX_QUERY_SPAN_DEG + 1e-9);
+            assert!(t.max().lng() - t.min().lng() <= MAX_QUERY_SPAN_DEG + 1e-9);
+        }
+    }
+
+    #[test]
+    fn tiles_tile_without_gaps_along_a_row() {
+        let tiles = split_bbox_for_overpass(&bbox(48.7, 2.1, 49.0, 2.6));
+        // Within the first row, each tile's east edge is the next one's west edge.
+        let mut row: Vec<&LLBBox> = tiles
+            .iter()
+            .filter(|t| (t.min().lat() - 48.7).abs() < 1e-9)
+            .collect();
+        row.sort_by(|a, b| a.min().lng().partial_cmp(&b.min().lng()).unwrap());
+        for pair in row.windows(2) {
+            assert!((pair[0].max().lng() - pair[1].min().lng()).abs() < 1e-9);
+        }
+    }
 }

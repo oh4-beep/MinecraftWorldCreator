@@ -114,6 +114,41 @@ impl OsmData {
             remark: None,
         }
     }
+
+    /// Combine per-tile Overpass responses into a single dataset.
+    ///
+    /// A large area is fetched as a grid of queries, and anything straddling a
+    /// tile edge comes back from every tile it touches. OSM ids are unique per
+    /// element type, so `(type, id)` is the natural dedupe key. Deduping once
+    /// over all parts keeps this linear rather than re-scanning per merge.
+    pub fn merged(parts: Vec<OsmData>) -> Self {
+        fn type_key(t: &str) -> u8 {
+            match t {
+                "node" => 0,
+                "way" => 1,
+                "relation" => 2,
+                _ => 3,
+            }
+        }
+
+        let mut seen: HashSet<(u8, u64)> = HashSet::new();
+        let mut elements: Vec<OsmElement> = Vec::new();
+        let mut remark: Option<String> = None;
+
+        for part in parts {
+            // Keep the first remark so an upstream note still surfaces.
+            if remark.is_none() {
+                remark = part.remark;
+            }
+            for element in part.elements {
+                if seen.insert((type_key(&element.r#type), element.id)) {
+                    elements.push(element);
+                }
+            }
+        }
+
+        OsmData { elements, remark }
+    }
 }
 
 struct SplitOsmData {
