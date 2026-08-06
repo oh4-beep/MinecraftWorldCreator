@@ -46,6 +46,7 @@ mod trees;
 mod version_check;
 mod water_depth;
 mod world_editor;
+mod world_index;
 mod world_utils;
 
 use args::Args;

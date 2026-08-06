@@ -530,6 +530,11 @@ pub fn generate_world_with_options(
     let ground = Arc::new(ground);
     // Materialize the lazy water-blend mask now, before world memory peaks.
     ground.warm_water_blend();
+
+    // Capture the searchable place/street index while the parsed OSM elements
+    // are still in hand; it gets written once the world folder exists.
+    let world_index = (world_format == WorldFormat::JavaAnvil)
+        .then(|| crate::world_index::build(&elements, &xzbbox, &ground));
     // Load the schematic tree pack once (None keeps procedural trees); shared with tile editors.
     let tree_pack =
         crate::trees::tree_pack::load(args, args.scale, args.ground_level).map(Arc::new);
@@ -1265,6 +1270,13 @@ pub fn generate_world_with_options(
         ) {
             Ok(size) => println!("World border set to {size:.0} blocks; everything beyond it is void"),
             Err(e) => eprintln!("Warning: Failed to confine world to the generated area: {e}"),
+        }
+
+        // Search index for the companion server plugin.
+        if let Some(index) = &world_index {
+            if let Err(e) = crate::world_index::write(index, &output_path) {
+                eprintln!("Warning: {e}");
+            }
         }
     }
 

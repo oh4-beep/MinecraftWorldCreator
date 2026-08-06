@@ -1,0 +1,36 @@
+name: ArnisNavigator
+version: '${version}'
+main: com.arnis.nav.ArnisNavigatorPlugin
+api-version: '26.1'
+description: Search, teleport and turn-by-turn navigation for Arnis-generated worlds.
+authors: [Arnis]
+website: https://github.com/louis-e/arnis
+
+commands:
+  find:
+    description: Search places, streets and addresses in the generated world.
+    usage: /find <query>
+    aliases: [arnisfind, lookup]
+  nav:
+    description: Turn-by-turn navigation. /nav <query>, /nav stop, /nav mode walk|car
+    usage: /nav <query>|stop|mode <walk|car>
+    aliases: [waze, goto]
+  waypoint:
+    description: Mark a place with a beacon you can follow with your compass.
+    usage: /waypoint <query>|clear
+    aliases: [wp]
+  arnismap:
+    description: Browse the world's landmarks by category.
+    usage: /arnismap
+    aliases: [worldmap, amap]
+
+permissions:
+  arnis.find:
+    description: Search the world index.
+    default: true
+  arnis.nav:
+    description: Use navigation and waypoints.
+    default: true
+  arnis.teleport:
+    description: Teleport straight to a search result.
+    default: op

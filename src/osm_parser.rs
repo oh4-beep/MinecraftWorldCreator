@@ -40,6 +40,11 @@ const IGNORED_TAGS: &[&str] = &[
     "ref:bygningsnr",
 ];
 
+// Kept even though they match an ignored prefix: none of these place blocks,
+// but the world index needs them so a player can search for a street address
+// ("Barth 13") or find a place under its English name.
+const INDEXED_TAGS: &[&str] = &["addr:street", "addr:housenumber", "name:en"];
+
 // Tag-key prefixes Arnis never reads (localized names, addresses, regional import refs).
 const IGNORED_PREFIXES: &[&str] = &[
     "addr:",
@@ -68,7 +73,9 @@ fn filter_tags(mut tags: HashMap<String, String>) -> HashMap<String, String> {
         if k == "start_date" {
             return keep_start_date;
         }
-        !IGNORED_TAGS.contains(&k.as_str()) && !IGNORED_PREFIXES.iter().any(|p| k.starts_with(p))
+        INDEXED_TAGS.contains(&k.as_str())
+            || (!IGNORED_TAGS.contains(&k.as_str())
+                && !IGNORED_PREFIXES.iter().any(|p| k.starts_with(p)))
     });
     tags
 }
